@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.amplify/
+.env
+.env.local
+.env.production
+amplify_outputs.json
+.secrets/
+*.log

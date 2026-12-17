@@ -1,0 +1,677 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DeadHour — Lock the Price Before It Drops</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/react@18/umd/react.development.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet" />
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', 'system-ui', 'sans-serif'],
+            mono: ['"JetBrains Mono"', 'monospace'],
+          }
+        }
+      }
+    }
+  </script>
+  <style>
+    body { background: #030712; color: #fff; font-family: 'Inter', sans-serif; }
+    @keyframes priceDrop {
+      0%   { color: #f59e0b; transform: scale(1); }
+      40%  { color: #ef4444; transform: scale(1.12); }
+      100% { color: #f59e0b; transform: scale(1); }
+    }
+    .price-flash { animation: priceDrop 0.45s ease-out; }
+    @keyframes pulseGreen {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.3; }
+    }
+    .live-dot { animation: pulseGreen 1s ease-in-out infinite; }
+    ::-webkit-scrollbar { width: 5px; }
+    ::-webkit-scrollbar-track { background: #111827; }
+    ::-webkit-scrollbar-thumb { background: #374151; border-radius: 9999px; }
+  </style>
+</head>
+<body class="min-h-screen">
+<div id="root"></div>
+
+<script type="text/babel">
+const { useState, useEffect, useRef, useCallback } = React;
+
+// ─── Utilities ────────────────────────────────────────────────────────────────
+
+function uid() {
+  return Math.random().toString(36).slice(2, 10).toUpperCase();
+}
+
+function fmtINR(n) {
+  return '₹' + n.toLocaleString('en-IN');
+}
+
+function fmtCountdown(ms) {
+  if (ms <= 0) return '00:00:00';
+  const s = Math.floor(ms / 1000);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  return [h, m, sec].map(v => String(v).padStart(2, '0')).join(':');
+}
+
+// ─── Seed data ────────────────────────────────────────────────────────────────
+
+function buildSeeds() {
+  const now = Date.now();
+  const exp = now + 2 * 60 * 60 * 1000;
+  const today = new Date().toLocaleDateString('en-IN', { weekday: 'short', month: 'short', day: 'numeric' });
+  return [
+    {
+      id: uid(), venueName: 'Skyline Box Cricket Turf', category: 'box-cricket',
+      emoji: '🏏', timeWindow: '8:00 PM – 10:00 PM', date: today,
+      basePrice: 1800, minFloorPrice: 600, dropAmount: 50, currentPrice: 1800,
+      status: 'live', expiresAt: exp, lastDropAt: now, createdAt: now,
+      photo: 'https://images.unsplash.com/photo-1540747913346-19e32dc3e97e?w=600&q=75',
+    },
+    {
+      id: uid(), venueName: 'Pulse Acoustic Jam Studio', category: 'music-studio',
+      emoji: '🎸', timeWindow: '7:00 PM – 9:00 PM', date: today,
+      basePrice: 1200, minFloorPrice: 400, dropAmount: 30, currentPrice: 1200,
+      status: 'live', expiresAt: exp, lastDropAt: now, createdAt: now,
+      photo: 'https://images.unsplash.com/photo-1598488035139-bdbb2231ce04?w=600&q=75',
+    },
+    {
+      id: uid(), venueName: 'Apex PS5 Gaming Lounge', category: 'gaming-cafe',
+      emoji: '🕹️', timeWindow: '9:00 PM – 11:00 PM', date: today,
+      basePrice: 900, minFloorPrice: 300, dropAmount: 20, currentPrice: 900,
+      status: 'live', expiresAt: exp, lastDropAt: now, createdAt: now,
+      photo: 'https://images.unsplash.com/photo-1593305841991-05c297ba4575?w=600&q=75',
+    },
+  ];
+}
+
+function loadSlots() {
+  try { return JSON.parse(localStorage.getItem('dh_slots') || 'null'); } catch { return null; }
+}
+function saveSlots(s) { localStorage.setItem('dh_slots', JSON.stringify(s)); }
+function loadBookings() {
+  try { return JSON.parse(localStorage.getItem('dh_bookings') || '[]'); } catch { return []; }
+}
+function saveBookings(b) { localStorage.setItem('dh_bookings', JSON.stringify(b)); }
+
+// ─── Category badge ───────────────────────────────────────────────────────────
+
+const CAT_STYLE = {
+  'box-cricket':  'bg-green-900/60 text-green-300 border-green-700',
+  'music-studio': 'bg-purple-900/60 text-purple-300 border-purple-700',
+  'gaming-cafe':  'bg-blue-900/60 text-blue-300 border-blue-700',
+  'sports':       'bg-orange-900/60 text-orange-300 border-orange-700',
+  'other':        'bg-gray-800 text-gray-300 border-gray-600',
+};
+function CategoryBadge({ category, emoji, label }) {
+  return (
+    <span className={`inline-flex items-center gap-1 text-xs font-semibold px-2 py-0.5 rounded border ${CAT_STYLE[category] || CAT_STYLE.other}`}>
+      {emoji} {label}
+    </span>
+  );
+}
+
+// ─── Price ticker ─────────────────────────────────────────────────────────────
+
+function PriceTicker({ slot }) {
+  const prevPrice = useRef(slot.currentPrice);
+  const spanRef = useRef(null);
+
+  useEffect(() => {
+    if (slot.currentPrice < prevPrice.current && spanRef.current) {
+      spanRef.current.classList.remove('price-flash');
+      void spanRef.current.offsetHeight;
+      spanRef.current.classList.add('price-flash');
+    }
+    prevPrice.current = slot.currentPrice;
+  }, [slot.currentPrice]);
+
+  const pct = slot.basePrice > slot.minFloorPrice
+    ? Math.round(((slot.basePrice - slot.currentPrice) / (slot.basePrice - slot.minFloorPrice)) * 100)
+    : 0;
+
+  if (slot.status === 'locked') return (
+    <div className="flex flex-col items-end">
+      <span className="text-2xl font-black font-mono text-emerald-400">{fmtINR(slot.currentPrice)}</span>
+      <span className="text-xs font-bold text-emerald-600 uppercase tracking-wider">Locked ✓</span>
+    </div>
+  );
+
+  if (slot.status === 'expired') return (
+    <div className="flex flex-col items-end">
+      <span className="text-2xl font-black font-mono text-gray-600 line-through">{fmtINR(slot.currentPrice)}</span>
+      <span className="text-xs font-bold text-gray-600 uppercase tracking-wider">Expired</span>
+    </div>
+  );
+
+  return (
+    <div className="flex flex-col items-end gap-0.5">
+      <div className="flex items-center gap-1.5">
+        <span className="text-amber-400 text-sm">📉</span>
+        <span ref={spanRef} className="text-2xl font-black font-mono text-amber-400 transition-all duration-200">
+          {fmtINR(slot.currentPrice)}
+        </span>
+      </div>
+      <div className="flex items-center gap-2 text-xs text-gray-500">
+        <span className="line-through">{fmtINR(slot.basePrice)}</span>
+        <span className="text-emerald-600 font-semibold">Floor {fmtINR(slot.minFloorPrice)}</span>
+      </div>
+      <div className="flex items-center gap-1.5 mt-0.5">
+        <div className="w-28 h-1.5 bg-gray-700 rounded-full overflow-hidden">
+          <div
+            className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-amber-500 transition-all duration-700"
+            style={{ width: `${Math.min(100, pct)}%` }}
+          />
+        </div>
+        <span className="text-xs text-gray-600">{pct}%</span>
+      </div>
+    </div>
+  );
+}
+
+// ─── Slot Card ────────────────────────────────────────────────────────────────
+
+function SlotCard({ slot, onLock }) {
+  const [remaining, setRemaining] = useState(() => Math.max(0, slot.expiresAt - Date.now()));
+  useEffect(() => {
+    const id = setInterval(() => setRemaining(Math.max(0, slot.expiresAt - Date.now())), 500);
+    return () => clearInterval(id);
+  }, [slot.expiresAt]);
+
+  const isLive   = slot.status === 'live';
+  const isLocked = slot.status === 'locked';
+
+  return (
+    <div className={`relative rounded-2xl overflow-hidden border transition-all duration-300 ${
+      isLive   ? 'border-emerald-800 bg-gray-900 hover:border-emerald-500 hover:shadow-xl hover:shadow-emerald-950' :
+      isLocked ? 'border-gray-700 bg-gray-900/50 opacity-75' :
+                 'border-gray-800 bg-gray-900/30 opacity-50'
+    }`}>
+      {/* Status badge */}
+      <div className={`absolute top-3 left-3 z-10 flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold border ${
+        isLive   ? 'bg-emerald-500/20 text-emerald-400 border-emerald-600/50' :
+        isLocked ? 'bg-gray-800 text-gray-400 border-gray-600' :
+                   'bg-gray-800 text-gray-600 border-gray-700'
+      }`}>
+        {isLive && <span className="live-dot w-1.5 h-1.5 rounded-full bg-emerald-400 inline-block" />}
+        {isLocked ? '🔒 LOCKED' : isLive ? 'LIVE DROPPING' : 'EXPIRED'}
+      </div>
+
+      {/* Photo */}
+      {slot.photo && (
+        <div className="h-36 overflow-hidden relative">
+          <img src={slot.photo} alt={slot.venueName} className="w-full h-full object-cover" loading="lazy" />
+          <div className="absolute inset-0 bg-gradient-to-b from-black/50 to-transparent" />
+        </div>
+      )}
+
+      <div className="p-4 flex flex-col gap-3">
+        {/* Header */}
+        <div className="flex items-start justify-between gap-2">
+          <div>
+            <h3 className="font-bold text-white text-base leading-tight">{slot.venueName}</h3>
+            <p className="text-xs text-gray-500 mt-0.5">📅 {slot.date}</p>
+          </div>
+          <CategoryBadge category={slot.category} emoji={slot.emoji} label={slot.label || slot.category} />
+        </div>
+
+        {/* Time + countdown */}
+        <div className="flex items-center justify-between">
+          <span className="text-sm text-gray-300">🕐 {slot.timeWindow}</span>
+          {isLive && (
+            <span className="font-mono text-sm font-semibold text-amber-400 tabular-nums">
+              ⏳ {fmtCountdown(remaining)}
+            </span>
+          )}
+          {isLocked && slot.passCode && (
+            <span className="font-mono text-xs text-gray-500">#{slot.passCode}</span>
+          )}
+        </div>
+
+        {/* Price + action */}
+        <div className="flex items-end justify-between gap-2">
+          <PriceTicker slot={slot} />
+          {isLive && (
+            <button
+              onClick={() => onLock(slot.id)}
+              className="flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-500 active:scale-95 text-white font-bold px-4 py-2 rounded-xl text-sm transition-all shadow-lg shadow-emerald-950"
+            >
+              🔒 Lock This Price
+            </button>
+          )}
+        </div>
+
+        {isLive && (
+          <p className="text-xs text-gray-600">
+            Drops {fmtINR(slot.dropAmount)} per interval · Floor at {fmtINR(slot.minFloorPrice)}
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ─── Booking Pass Modal ───────────────────────────────────────────────────────
+
+function BookingPassModal({ booking, onClose }) {
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm" onClick={onClose}>
+      <div className="bg-gray-900 border border-emerald-700 rounded-2xl max-w-sm w-full shadow-2xl shadow-emerald-950 overflow-hidden"
+           onClick={e => e.stopPropagation()}>
+        {/* Header */}
+        <div className="bg-gradient-to-r from-emerald-900/80 to-teal-900/80 px-6 py-5 flex items-center gap-3">
+          <span className="text-3xl">✅</span>
+          <div>
+            <p className="text-xs text-emerald-500 font-bold uppercase tracking-widest">Price Locked!</p>
+            <h2 className="text-xl font-black text-white">Your Booking Pass</h2>
+          </div>
+          <button onClick={onClose} className="ml-auto text-gray-400 hover:text-white text-xl">✕</button>
+        </div>
+
+        <div className="p-6 flex flex-col gap-4">
+          {booking.photo && (
+            <img src={booking.photo} alt={booking.venueName} className="w-full h-28 object-cover rounded-xl" />
+          )}
+
+          <div>
+            <h3 className="font-bold text-white text-base">{booking.venueName}</h3>
+            <div className="text-sm text-gray-400 mt-1 space-y-0.5">
+              <p>📅 {booking.date}</p>
+              <p>🕐 {booking.timeWindow}</p>
+              <p>⏱️ Locked at {new Date(booking.lockedAt).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}</p>
+            </div>
+          </div>
+
+          {/* Tear line */}
+          <div className="flex items-center gap-2">
+            <div className="flex-1 border-t border-dashed border-gray-700" />
+            <div className="w-3 h-3 rounded-full bg-gray-950 border border-gray-700" />
+            <div className="flex-1 border-t border-dashed border-gray-700" />
+          </div>
+
+          <div className="flex items-center justify-between">
+            <div>
+              <p className="text-xs text-gray-500 uppercase tracking-widest">Locked Price</p>
+              <p className="text-3xl font-black font-mono text-emerald-400">{fmtINR(booking.lockedPrice)}</p>
+            </div>
+            <div className="text-right">
+              <p className="text-xs text-gray-500 uppercase tracking-widest">Pass Code</p>
+              <p className="font-mono text-lg font-bold text-white tracking-widest">{booking.passCode}</p>
+            </div>
+          </div>
+
+          <button
+            onClick={onClose}
+            className="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-bold py-3 rounded-xl transition-colors mt-1"
+          >
+            💾 Save &amp; Continue
+          </button>
+          <p className="text-xs text-gray-600 text-center">Show this pass code at the venue. No payment taken yet.</p>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ─── Player View ──────────────────────────────────────────────────────────────
+
+function PlayerView({ slots, onLock, fastTick }) {
+  const live    = slots.filter(s => s.status === 'live');
+  const locked  = slots.filter(s => s.status === 'locked');
+  const expired = slots.filter(s => s.status === 'expired');
+
+  return (
+    <div className="flex flex-col gap-8">
+      {/* Hero */}
+      <div className="text-center pt-6 pb-2">
+        <div className="inline-flex items-center gap-2 bg-emerald-500/10 border border-emerald-500/30 rounded-full px-4 py-1.5 text-emerald-400 text-sm font-semibold mb-4">
+          📉 Prices drop in real time — lock before it hits the floor
+        </div>
+        <h1 className="text-4xl sm:text-5xl font-black text-white leading-tight">
+          Tonight's Off-Peak<br />
+          <span className="text-transparent bg-clip-text bg-gradient-to-r from-emerald-400 to-teal-300">
+            Venue Slots
+          </span>
+        </h1>
+        <p className="mt-3 text-gray-400 max-w-lg mx-auto text-base">
+          Venues drop their unsold slots at a live-ticking price. The closer to the slot time, the cheaper — until someone locks it.
+        </p>
+      </div>
+
+      {fastTick && (
+        <div className="flex items-center gap-2 bg-amber-500/10 border border-amber-500/30 rounded-xl px-4 py-3 text-amber-400 text-sm">
+          ⚡ <strong>Fast-Tick Demo ON</strong> — prices drop every 10 seconds. Toggle off for 60s real-time mode.
+        </div>
+      )}
+
+      {live.length > 0 && (
+        <section>
+          <h2 className="text-xs font-bold uppercase tracking-widest text-emerald-500 mb-3 flex items-center gap-2">
+            <span className="live-dot w-1.5 h-1.5 rounded-full bg-emerald-500 inline-block" />
+            Live Dropping ({live.length})
+          </h2>
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            {live.map(s => <SlotCard key={s.id} slot={s} onLock={onLock} />)}
+          </div>
+        </section>
+      )}
+
+      {locked.length > 0 && (
+        <section>
+          <h2 className="text-xs font-bold uppercase tracking-widest text-gray-500 mb-3">🔒 Locked ({locked.length})</h2>
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            {locked.map(s => <SlotCard key={s.id} slot={s} onLock={onLock} />)}
+          </div>
+        </section>
+      )}
+
+      {expired.length > 0 && (
+        <section>
+          <h2 className="text-xs font-bold uppercase tracking-widest text-gray-700 mb-3">Expired ({expired.length})</h2>
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            {expired.map(s => <SlotCard key={s.id} slot={s} onLock={onLock} />)}
+          </div>
+        </section>
+      )}
+    </div>
+  );
+}
+
+// ─── Venue Owner View ─────────────────────────────────────────────────────────
+
+const CATEGORIES = [
+  { value: 'box-cricket',  label: 'Box Cricket',  emoji: '🏏' },
+  { value: 'music-studio', label: 'Music Studio', emoji: '🎸' },
+  { value: 'gaming-cafe',  label: 'Gaming Café',  emoji: '🕹️' },
+  { value: 'sports',       label: 'Sports',       emoji: '⚽' },
+  { value: 'other',        label: 'Other',        emoji: '📍' },
+];
+
+const EMPTY_FORM = {
+  venueName: '', category: 'box-cricket', timeWindow: '', date: '',
+  basePrice: '', minFloorPrice: '', dropAmount: '', expiresInMinutes: '120', photoUrl: '',
+};
+
+function VenueOwnerView({ slots, onAddSlot }) {
+  const [form, setForm]       = useState(EMPTY_FORM);
+  const [submitted, setSubmit] = useState(false);
+  const [error, setError]     = useState('');
+  const bookings = loadBookings();
+
+  const active   = slots.filter(s => s.status === 'live');
+  const locked   = slots.filter(s => s.status === 'locked');
+  const revenue  = locked.reduce((sum, s) => sum + s.currentPrice, 0);
+
+  const set = key => e => setForm(f => ({ ...f, [key]: e.target.value }));
+
+  const submit = e => {
+    e.preventDefault();
+    setError('');
+    const base  = parseInt(form.basePrice);
+    const floor = parseInt(form.minFloorPrice);
+    const drop  = parseInt(form.dropAmount);
+    const mins  = parseInt(form.expiresInMinutes);
+    if (!form.venueName.trim())      return setError('Venue name is required');
+    if (!form.timeWindow.trim())     return setError('Time window is required');
+    if (!form.date.trim())           return setError('Date is required');
+    if (isNaN(base)  || base  <= 0)  return setError('Base price must be positive');
+    if (isNaN(floor) || floor <= 0)  return setError('Floor price must be positive');
+    if (floor >= base)               return setError('Floor must be less than base price');
+    if (isNaN(drop)  || drop  <= 0)  return setError('Drop amount must be positive');
+    if (isNaN(mins)  || mins  <= 0)  return setError('Expiry minutes must be positive');
+
+    const cat = CATEGORIES.find(c => c.value === form.category);
+    onAddSlot({
+      venueName: form.venueName.trim(), category: form.category,
+      emoji: cat.emoji, label: cat.label,
+      timeWindow: form.timeWindow.trim(), date: form.date.trim(),
+      basePrice: base, minFloorPrice: floor, dropAmount: drop,
+      expiresAt: Date.now() + mins * 60000,
+      photo: form.photoUrl.trim() || '',
+    });
+    setForm(EMPTY_FORM);
+    setSubmit(true);
+    setTimeout(() => setSubmit(false), 3000);
+  };
+
+  const inp = 'w-full bg-gray-800 border border-gray-700 text-white rounded-lg px-3 py-2.5 text-sm placeholder-gray-600 focus:outline-none focus:border-emerald-600 focus:ring-1 focus:ring-emerald-600 transition-colors';
+
+  return (
+    <div className="flex flex-col gap-8 pt-4">
+      {/* Stats */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        {[
+          { label: 'Active Slots',       val: active.length,         icon: '🟢', c: 'border-emerald-800 bg-emerald-900/20 text-emerald-400' },
+          { label: 'Locked Bookings',    val: bookings.length,       icon: '🔒', c: 'border-blue-800   bg-blue-900/20   text-blue-400'    },
+          { label: 'Recovered Revenue',  val: fmtINR(revenue),       icon: '💰', c: 'border-amber-800  bg-amber-900/20  text-amber-400'   },
+        ].map(({ label, val, icon, c }) => (
+          <div key={label} className={`rounded-2xl border p-5 ${c}`}>
+            <p className="text-xs font-semibold text-gray-500 uppercase tracking-widest mb-1">{icon} {label}</p>
+            <p className={`text-3xl font-black font-mono`}>{val}</p>
+          </div>
+        ))}
+      </div>
+
+      {/* Form */}
+      <div className="bg-gray-900 border border-gray-800 rounded-2xl overflow-hidden">
+        <div className="px-6 py-4 border-b border-gray-800 flex items-center gap-2">
+          <span className="text-emerald-400">➕</span>
+          <h2 className="font-bold text-white">List a New Unsold Slot</h2>
+        </div>
+        <form onSubmit={submit} className="p-6 grid grid-cols-1 sm:grid-cols-2 gap-5">
+          {[
+            { label: 'Venue Name *',               key: 'venueName',         type: 'text',   ph: 'e.g. Skyline Box Cricket Turf' },
+            { label: 'Time Window *',              key: 'timeWindow',        type: 'text',   ph: 'e.g. 7:00 PM – 9:00 PM' },
+            { label: 'Date *',                     key: 'date',              type: 'text',   ph: 'e.g. Sat, Jun 14' },
+            { label: 'Base Price ₹ *',             key: 'basePrice',         type: 'number', ph: '1800' },
+            { label: 'Minimum Floor Price ₹ *',    key: 'minFloorPrice',     type: 'number', ph: '600' },
+            { label: 'Drop Amount per Interval ₹ *', key: 'dropAmount',      type: 'number', ph: '50' },
+            { label: 'Expiry (minutes from now)',  key: 'expiresInMinutes',  type: 'number', ph: '120' },
+            { label: 'Photo URL (optional)',       key: 'photoUrl',          type: 'url',    ph: 'https://…', span: true },
+          ].map(({ label, key, type, ph, span }) => (
+            <div key={key} className={span ? 'sm:col-span-2' : ''}>
+              <label className="block text-xs font-semibold text-gray-400 uppercase tracking-wider mb-1.5">{label}</label>
+              <input type={type} placeholder={ph} value={form[key]} onChange={set(key)} className={inp} />
+            </div>
+          ))}
+
+          <div className="sm:col-span-2">
+            <label className="block text-xs font-semibold text-gray-400 uppercase tracking-wider mb-1.5">Category *</label>
+            <select value={form.category} onChange={set('category')} className={inp}>
+              {CATEGORIES.map(c => (
+                <option key={c.value} value={c.value}>{c.emoji} {c.label}</option>
+              ))}
+            </select>
+          </div>
+
+          {error && (
+            <p className="sm:col-span-2 text-sm text-red-400 bg-red-900/20 border border-red-800 rounded-lg px-3 py-2">{error}</p>
+          )}
+
+          <div className="sm:col-span-2 flex items-center gap-3">
+            <button type="submit"
+              className="flex items-center gap-2 bg-emerald-600 hover:bg-emerald-500 active:scale-95 text-white font-bold px-6 py-2.5 rounded-xl transition-all">
+              ➕ List Slot Live
+            </button>
+            {submitted && <span className="text-emerald-400 text-sm font-medium">✅ Slot is now live on the marketplace!</span>}
+          </div>
+        </form>
+      </div>
+
+      {/* Bookings table */}
+      {bookings.length > 0 && (
+        <div className="bg-gray-900 border border-gray-800 rounded-2xl overflow-hidden">
+          <div className="px-6 py-4 border-b border-gray-800">
+            <h2 className="font-bold text-white">📊 Locked Bookings</h2>
+          </div>
+          <div className="divide-y divide-gray-800">
+            {bookings.map(b => (
+              <div key={b.id} className="px-6 py-4 flex items-center justify-between gap-4">
+                <div>
+                  <p className="font-semibold text-white text-sm">{b.venueName}</p>
+                  <p className="text-xs text-gray-500">{b.date} · {b.timeWindow}</p>
+                </div>
+                <div className="text-right">
+                  <p className="font-bold font-mono text-emerald-400">{fmtINR(b.lockedPrice)}</p>
+                  <p className="text-xs text-gray-600 font-mono">{b.passCode}</p>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ─── Top Bar ──────────────────────────────────────────────────────────────────
+
+function TopBar({ role, setRole, fastTick, setFastTick }) {
+  return (
+    <header className="sticky top-0 z-50 bg-gray-950 border-b border-gray-800 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+      <div className="flex items-center gap-2 select-none">
+        <span className="text-2xl">⏱️</span>
+        <span className="text-xl font-black tracking-tight text-white">
+          Dead<span className="text-emerald-400">Hour</span>
+        </span>
+        <span className="hidden sm:inline text-xs text-gray-600 ml-1">reverse-clock marketplace</span>
+      </div>
+      <div className="flex items-center gap-2 flex-wrap">
+        <button
+          onClick={() => setFastTick(!fastTick)}
+          className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-all ${
+            fastTick ? 'bg-amber-500/20 border-amber-500 text-amber-400' : 'bg-gray-800 border-gray-700 text-gray-400 hover:border-gray-500'
+          }`}
+        >
+          ⚡ Fast-Tick {fastTick ? 'ON (10s)' : 'OFF'}
+        </button>
+        <div className="flex rounded-lg overflow-hidden border border-gray-700 text-xs font-semibold">
+          <button onClick={() => setRole('player')}
+            className={`px-3 py-1.5 transition-colors ${role === 'player' ? 'bg-emerald-600 text-white' : 'bg-gray-800 text-gray-400 hover:bg-gray-700'}`}>
+            🎮 Player
+          </button>
+          <button onClick={() => setRole('venue-owner')}
+            className={`px-3 py-1.5 transition-colors ${role === 'venue-owner' ? 'bg-emerald-600 text-white' : 'bg-gray-800 text-gray-400 hover:bg-gray-700'}`}>
+            🏟️ Venue Owner
+          </button>
+        </div>
+        <span className="text-xs text-gray-600 hidden sm:inline">Demo Mode</span>
+      </div>
+    </header>
+  );
+}
+
+// ─── App root ─────────────────────────────────────────────────────────────────
+
+function App() {
+  const [role, setRole]         = useState('player');
+  const [fastTick, setFastTick] = useState(false);
+  const [booking, setBooking]   = useState(null);
+
+  const [slots, setSlots] = useState(() => {
+    const saved = loadSlots();
+    if (saved && saved.length > 0) return saved;
+    const seeds = buildSeeds();
+    saveSlots(seeds);
+    return seeds;
+  });
+
+  const intervalMs = fastTick ? 10000 : 60000;
+
+  // Price-drop engine
+  useEffect(() => {
+    const id = setInterval(() => {
+      const now = Date.now();
+      setSlots(prev => {
+        let changed = false;
+        const next = prev.map(s => {
+          if (s.status !== 'live') return s;
+          if (now >= s.expiresAt) { changed = true; return { ...s, status: 'expired' }; }
+          if (now - s.lastDropAt < intervalMs) return s;
+          const newPrice = Math.max(s.minFloorPrice, s.currentPrice - s.dropAmount);
+          changed = true;
+          return { ...s, currentPrice: newPrice, lastDropAt: now };
+        });
+        if (changed) saveSlots(next);
+        return changed ? next : prev;
+      });
+    }, 1000);
+    return () => clearInterval(id);
+  }, [intervalMs]);
+
+  // Cross-tab sync
+  useEffect(() => {
+    const onStorage = () => {
+      const fresh = loadSlots();
+      if (fresh) setSlots(fresh);
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, []);
+
+  const lockSlot = useCallback(id => {
+    const fresh = loadSlots() || slots;
+    const target = fresh.find(s => s.id === id);
+    if (!target || target.status !== 'live') return;
+
+    const passCode = `DH-${uid()}`;
+    const now = Date.now();
+    const newBooking = {
+      id: uid(), slotId: target.id, venueName: target.venueName,
+      category: target.category, timeWindow: target.timeWindow,
+      date: target.date, lockedPrice: target.currentPrice,
+      passCode, lockedAt: now, photo: target.photo,
+    };
+
+    const updated = fresh.map(s =>
+      s.id === id ? { ...s, status: 'locked', lockedAt: now, passCode } : s
+    );
+    saveSlots(updated);
+    const bks = loadBookings();
+    saveBookings([...bks, newBooking]);
+    setSlots(updated);
+    setBooking(newBooking);
+  }, [slots]);
+
+  const addSlot = useCallback(data => {
+    const now = Date.now();
+    const slot = { ...data, id: uid(), currentPrice: data.basePrice, status: 'live', createdAt: now, lastDropAt: now };
+    setSlots(prev => { const next = [...prev, slot]; saveSlots(next); return next; });
+  }, []);
+
+  return (
+    <div className="min-h-screen flex flex-col" style={{ background: '#030712' }}>
+      <TopBar role={role} setRole={setRole} fastTick={fastTick} setFastTick={setFastTick} />
+      <main className="flex-1 max-w-6xl mx-auto w-full px-4 pb-12">
+        {role === 'player'
+          ? <PlayerView slots={slots} onLock={lockSlot} fastTick={fastTick} />
+          : <VenueOwnerView slots={slots} onAddSlot={addSlot} />
+        }
+      </main>
+      <footer className="border-t border-gray-800 py-5 px-4 text-center text-xs text-gray-600">
+        <p>
+          <span className="text-gray-500 font-semibold">DeadHour</span> — Built with React, Tailwind &amp;{' '}
+          <a href="https://aws.amazon.com/amplify/" target="_blank" rel="noreferrer" className="text-emerald-700 hover:text-emerald-500 underline">AWS Amplify</a>
+          {' '}· AWS Hackathon 2026 · #commercial-potential
+        </p>
+      </footer>
+      {booking && <BookingPassModal booking={booking} onClose={() => setBooking(null)} />}
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+</script>
+</body>
+</html>
