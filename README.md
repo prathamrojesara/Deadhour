@@ -4,7 +4,7 @@
 
 DeadHour is a live, reverse-clock marketplace where local venues (box-cricket turfs, music jam studios, gaming lounges) post their unsold off-peak slots at a base price that **drops in real time** as the slot time approaches — until a player locks the price.
 
-**Live App:** `https://preview--deadhour.amplify.app/` *(URL printed after deploy)*
+**Live App:** https://deadhour.amplify.app
 
 ---
 
